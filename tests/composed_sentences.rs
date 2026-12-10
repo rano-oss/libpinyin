@@ -122,4 +122,35 @@ fn composed_sentences_and_rank_options() {
         .next()
         .map(|c| c.text);
     assert_eq!(ux_top.as_deref(), Some("我是挪威人"));
+
+    // n-best: default clamps to 2; raising count can surface alternate full paths.
+    assert_eq!(engine.model.config.composed_sentence_count_clamped(), 2);
+    engine.configure(|c| c.composed_sentence_count = 3);
+    assert_eq!(engine.model.config.composed_sentence_count_clamped(), 3);
+    engine.configure(|c| c.composed_sentence_count = 99);
+    assert_eq!(engine.model.config.composed_sentence_count_clamped(), 3);
+
+    // Ambiguous name-like tail: expect more than one full-coverage sentence when nbest=3.
+    engine.configure(|c| {
+        c.composed_sentence_count = 3;
+        c.emit_composed_sentences = true;
+        c.candidate_rank_mode = CandidateRankMode::MatchedSpanThenScore;
+    });
+    let nbest_tops: Vec<_> = engine
+        .input("woshiaiwen")
+        .into_iter()
+        .take(8)
+        .map(|c| c.text)
+        .collect();
+    let Some(best_len) = nbest_tops.first().map(|t| t.chars().count()) else {
+        panic!("expected candidates for woshiaiwen, got {nbest_tops:?}");
+    };
+    let full_span = nbest_tops
+        .iter()
+        .filter(|t| t.chars().count() == best_len)
+        .count();
+    assert!(
+        full_span >= 2,
+        "n-best=3 should surface ≥2 full-span sentences for woshiaiwen, got {nbest_tops:?}"
+    );
 }

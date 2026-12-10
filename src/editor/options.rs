@@ -23,6 +23,7 @@ macro_rules! each_shared_field {
             sort_by_pinyin_length,
             double_pinyin_scheme,
             emit_composed_sentences,
+            composed_sentence_count,
             candidate_rank_mode,
             fuzzy,
             incomplete_penalty
@@ -54,6 +55,7 @@ pub struct EditorOptions {
     pub sort_by_pinyin_length: bool,
     pub double_pinyin_scheme: Option<String>,
     pub emit_composed_sentences: bool,
+    pub composed_sentence_count: usize,
     pub candidate_rank_mode: CandidateRankMode,
     pub fuzzy: Vec<String>,
     pub incomplete_penalty: i32,
@@ -83,6 +85,7 @@ impl Default for EditorOptions {
             sort_by_pinyin_length: c.sort_by_pinyin_length,
             double_pinyin_scheme: c.double_pinyin_scheme.clone(),
             emit_composed_sentences: c.emit_composed_sentences,
+            composed_sentence_count: c.composed_sentence_count,
             candidate_rank_mode: c.candidate_rank_mode,
             fuzzy: c.fuzzy.clone(),
             incomplete_penalty: c.incomplete_penalty,

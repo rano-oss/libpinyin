@@ -65,6 +65,7 @@ pub fn apply_c_compat(engine: &mut Engine) {
 pub fn apply_best_ux(engine: &mut Engine) {
     engine.configure(|c| {
         c.emit_composed_sentences = true;
+        c.composed_sentence_count = 2;
         c.candidate_rank_mode = CandidateRankMode::MatchedSpanThenScore;
     });
 }

@@ -56,6 +56,11 @@ pub struct Config {
 
     pub show_raw_double_pinyin: bool,
     pub emit_composed_sentences: bool,
+    /// How many full-coverage composed sentences to emit (fcitx-style n-best).
+    /// Clamped to `1..=3` at use sites. Default `2`. Ignored when
+    /// [`Self::emit_composed_sentences`] is false.
+    #[serde(default = "default_composed_sentence_count")]
+    pub composed_sentence_count: usize,
     pub candidate_rank_mode: CandidateRankMode,
     pub choose_char_from_phrase: bool,
     pub learning_enabled: bool,
@@ -91,6 +96,7 @@ impl Default for Config {
             unigram_factor: 3.0,
             show_raw_double_pinyin: false,
             emit_composed_sentences: true,
+            composed_sentence_count: default_composed_sentence_count(),
             candidate_rank_mode: CandidateRankMode::MatchedSpanThenScore,
             choose_char_from_phrase: true,
             learning_enabled: true,
@@ -105,10 +111,19 @@ impl Default for Config {
     }
 }
 
+fn default_composed_sentence_count() -> usize {
+    2
+}
+
 impl Config {
     /// Index of `ch` in [`Self::select_keys`] (0-based), if it is a selection key.
     pub fn selection_key_index(&self, ch: char) -> Option<usize> {
         self.select_keys.chars().position(|c| c == ch)
+    }
+
+    /// Clamped n-best sentence count used by the engine (`1..=3`).
+    pub fn composed_sentence_count_clamped(&self) -> usize {
+        self.composed_sentence_count.clamp(1, 3)
     }
 }
 

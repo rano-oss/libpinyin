@@ -493,7 +493,7 @@ impl Engine {
         let mut seen: HashSet<String> = HashSet::with_capacity(64);
         let seg_pinyin_poss = Self::pinyin_poss_for_span(seg);
         let allow_fuzzy = self.model.config.allow_fuzzy;
-        let (lambda, unigram_factor, sentence_length_penalty, emit_sentences, total_freq) = {
+        let (lambda, unigram_factor, sentence_length_penalty, emit_sentences, sentence_nbest, total_freq) = {
             let cfg = &self.model.config;
             let lex = &self.model.lexicon;
             (
@@ -501,6 +501,7 @@ impl Engine {
                 cfg.unigram_factor,
                 cfg.sentence_length_penalty,
                 allow_composed_sentence && cfg.emit_composed_sentences,
+                cfg.composed_sentence_count_clamped(),
                 lex.total_freq(),
             )
         };
@@ -601,9 +602,10 @@ impl Engine {
             }
         }
 
-        // Composed sentence needs DP (n≥2). Skipped when emit_composed_sentences is off.
+        // Composed sentences need DP (n≥2). Skipped when emit_composed_sentences is off.
+        // n-best (fcitx-style) keeps alternate full-coverage paths in the bar.
         if emit_sentences && n >= 2 {
-            if let Some((text, score)) = self.compose_sentence_dp(
+            for (text, score) in self.compose_sentence_dp(
                 seg,
                 lexicon,
                 word_bigram,
@@ -614,6 +616,7 @@ impl Engine {
                 allow_fuzzy,
                 usize::MAX, // full phrase index per span (C fidelity)
                 AMB_SPAN_SYLLABLES,
+                sentence_nbest,
             ) {
                 push_unique(&mut results, &mut seen, Candidate::new(text, score));
             }
@@ -622,7 +625,7 @@ impl Engine {
         results
     }
 
-    /// Sentence DP only. Returns `(text, score)`.
+    /// Sentence DP only. Returns the best full-coverage path.
     fn compose_best_sentence(&self, seg: &[Syllable]) -> Option<String> {
         let n = seg.len();
         if n == 0 {
@@ -653,11 +656,17 @@ impl Engine {
             allow_fuzzy,
             usize::MAX,
             AMB_SPAN_SYLLABLES,
+            1,
         )
+        .into_iter()
+        .next()
         .map(|(text, _)| text)
     }
 
     /// Core phrase DP over a segmentation. Shared by candidate emit and `best_sentence`.
+    ///
+    /// Returns up to `nbest` unique full-coverage sentences, best first. Uses a
+    /// small beam so alternate segmentations (我是艾文 / 我是爱文) can surface.
     #[allow(clippy::too_many_arguments)]
     fn compose_sentence_dp(
         &self,
@@ -671,15 +680,20 @@ impl Engine {
         allow_fuzzy: bool,
         dp_lookup_top: usize,
         amb_span_syllables: usize,
-    ) -> Option<(String, f32)> {
+        nbest: usize,
+    ) -> Vec<(String, f32)> {
         let n = seg.len();
+        let nbest = nbest.max(1);
+        // Slightly wider mid-lattice beam than final n-best so diversity survives.
+        let beam_width = nbest.saturating_mul(2).clamp(1, 8);
+
         if n < 2 {
-            // Single syllable: best lexicon head is the "sentence".
+            // Single syllable: top lexicon heads are the "sentences".
             if n == 1 {
                 let key = seg[0].text.as_str();
                 let poss = Self::pinyin_poss_for_span(seg);
                 let amb = allow_fuzzy;
-                let mut best: Option<(String, f32)> = None;
+                let mut ranked: Vec<(String, f32)> = Vec::new();
                 for (lookup_key, key_poss) in Self::lookup_key_variants(&[key], amb) {
                     for (word_text, freq) in
                         lexicon.lookup_with_freq_top(&lookup_key, dp_lookup_top)
@@ -695,18 +709,19 @@ impl Engine {
                             unigram_factor,
                             total_freq,
                         );
-                        let better = match &best {
-                            None => true,
-                            Some((_, s)) => score > *s,
-                        };
-                        if better {
-                            best = Some((word_text, score));
+                        if ranked.iter().any(|(t, _)| t == &word_text) {
+                            continue;
                         }
+                        ranked.push((word_text, score));
                     }
                 }
-                return best;
+                ranked.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                ranked.truncate(nbest);
+                return ranked;
             }
-            return None;
+            return Vec::new();
         }
 
         struct Step {
@@ -716,36 +731,154 @@ impl Engine {
             total_score: f32,
             total_chars: u16,
         }
-        let mut steps: Vec<Step> = Vec::with_capacity(n * 4);
-        let mut best_head: Vec<Option<u16>> = vec![None; n + 1];
+        let mut steps: Vec<Step> = Vec::with_capacity(n * beam_width * 4);
+        // beams[i] = step indices ending at syllable boundary i, best-first.
+        let mut beams: Vec<Vec<u16>> = vec![Vec::new(); n + 1];
 
         const MAX_SHORT_SYLLABLES: usize = 4;
         // Pre-speed-slim used 10; restore for long-phrase recall.
         const MAX_LONG_LOOKUP_SYLLABLES: usize = 10;
 
-        for i in 0..n {
-            if i > 0 && best_head[i].is_none() {
-                continue;
+        let consider = |beams: &mut [Vec<u16>],
+                        steps: &mut Vec<Step>,
+                        end: usize,
+                        word: String,
+                        step_score: f32,
+                        prev: u16,
+                        total_score: f32,
+                        total_chars: u16,
+                        penalty: f32,
+                        width: usize| {
+            let beam = &mut beams[end];
+            let beats_worst = beam.len() < width
+                || beam.last().is_some_and(|&worst| {
+                    let old = &steps[worst as usize];
+                    Self::totals_better_than(
+                        total_score,
+                        total_chars as i32,
+                        old.total_score,
+                        old.total_chars as i32,
+                        penalty,
+                    )
+                });
+            if !beats_worst {
+                return;
             }
-            let prev_idx = if i == 0 { None } else { best_head[i] };
-            let (prev_total, prev_chars) = match prev_idx {
-                None => (0.0f32, 0u16),
-                Some(idx) => {
-                    let s = &steps[idx as usize];
-                    (s.total_score, s.total_chars)
+            // Skip duplicate (same surface + same prev) already in beam.
+            if beam.iter().any(|&idx| {
+                let s = &steps[idx as usize];
+                s.prev == prev && s.word == word
+            }) {
+                return;
+            }
+            let idx = steps.len() as u16;
+            steps.push(Step {
+                word,
+                step_score,
+                prev,
+                total_score,
+                total_chars,
+            });
+            beam.push(idx);
+            beam.sort_by(|&a, &b| {
+                let sa = &steps[a as usize];
+                let sb = &steps[b as usize];
+                if Self::totals_better_than(
+                    sa.total_score,
+                    sa.total_chars as i32,
+                    sb.total_score,
+                    sb.total_chars as i32,
+                    penalty,
+                ) {
+                    std::cmp::Ordering::Less
+                } else if Self::totals_better_than(
+                    sb.total_score,
+                    sb.total_chars as i32,
+                    sa.total_score,
+                    sa.total_chars as i32,
+                    penalty,
+                ) {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
                 }
-            };
-            let prev_word_owned: Option<String> =
-                prev_idx.map(|idx| steps[idx as usize].word.clone());
+            });
+            if beam.len() > width {
+                beam.truncate(width);
+            }
+        };
 
-            for len in 1..=std::cmp::min(MAX_SHORT_SYLLABLES, n - i) {
-                let span_poss = Self::pinyin_poss_for_span(&seg[i..i + len]);
-                let span_syllables: Vec<&str> =
-                    seg[i..i + len].iter().map(|s| s.text.as_str()).collect();
-                let amb = allow_fuzzy && len <= amb_span_syllables;
-                for (lookup_key, key_poss) in Self::lookup_key_variants(&span_syllables, amb) {
-                    let poss = (span_poss * key_poss).max(0.01);
-                    let hits = lexicon.lookup_with_freq_top(&lookup_key, dp_lookup_top);
+        for i in 0..n {
+            let prevs: Vec<Option<u16>> = if i == 0 {
+                vec![None]
+            } else if beams[i].is_empty() {
+                continue;
+            } else {
+                beams[i].iter().copied().map(Some).collect()
+            };
+
+            for prev_idx in prevs {
+                let (prev_total, prev_chars) = match prev_idx {
+                    None => (0.0f32, 0u16),
+                    Some(idx) => {
+                        let s = &steps[idx as usize];
+                        (s.total_score, s.total_chars)
+                    }
+                };
+                let prev_word_owned: Option<String> =
+                    prev_idx.map(|idx| steps[idx as usize].word.clone());
+                let prev_link = prev_idx.unwrap_or(u16::MAX);
+
+                for len in 1..=std::cmp::min(MAX_SHORT_SYLLABLES, n - i) {
+                    let span_poss = Self::pinyin_poss_for_span(&seg[i..i + len]);
+                    let span_syllables: Vec<&str> =
+                        seg[i..i + len].iter().map(|s| s.text.as_str()).collect();
+                    let amb = allow_fuzzy && len <= amb_span_syllables;
+                    for (lookup_key, key_poss) in Self::lookup_key_variants(&span_syllables, amb)
+                    {
+                        let poss = (span_poss * key_poss).max(0.01);
+                        let hits = lexicon.lookup_with_freq_top(&lookup_key, dp_lookup_top);
+                        for (word_text, freq) in hits {
+                            let step_score = Self::score_step_fast(
+                                &self.model.userdict,
+                                word_bigram,
+                                &word_text,
+                                freq,
+                                prev_word_owned.as_deref(),
+                                poss,
+                                lambda,
+                                unigram_factor,
+                                total_freq,
+                            );
+                            let total_score = prev_total + step_score;
+                            let total_chars = prev_chars + word_text.chars().count() as u16;
+                            consider(
+                                &mut beams,
+                                &mut steps,
+                                i + len,
+                                word_text,
+                                step_score,
+                                prev_link,
+                                total_score,
+                                total_chars,
+                                sentence_length_penalty,
+                                beam_width,
+                            );
+                        }
+                    }
+                }
+
+                for len in
+                    (MAX_SHORT_SYLLABLES + 1)..=std::cmp::min(MAX_LONG_LOOKUP_SYLLABLES, n - i)
+                {
+                    let span_syllables: Vec<&str> =
+                        seg[i..i + len].iter().map(|s| s.text.as_str()).collect();
+                    let exact = span_syllables.join("'");
+                    if !lexicon.has_key(&exact) {
+                        continue;
+                    }
+                    let span_poss = Self::pinyin_poss_for_span(&seg[i..i + len]);
+                    let hits = lexicon.lookup_with_freq_top(&exact, dp_lookup_top);
                     for (word_text, freq) in hits {
                         let step_score = Self::score_step_fast(
                             &self.model.userdict,
@@ -753,109 +886,55 @@ impl Engine {
                             &word_text,
                             freq,
                             prev_word_owned.as_deref(),
-                            poss,
+                            span_poss,
                             lambda,
                             unigram_factor,
                             total_freq,
                         );
                         let total_score = prev_total + step_score;
                         let total_chars = prev_chars + word_text.chars().count() as u16;
-                        let end = i + len;
-                        let better = match best_head[end] {
-                            None => true,
-                            Some(idx) => {
-                                let old = &steps[idx as usize];
-                                Self::totals_better_than(
-                                    total_score,
-                                    total_chars as i32,
-                                    old.total_score,
-                                    old.total_chars as i32,
-                                    sentence_length_penalty,
-                                )
-                            }
-                        };
-                        if better {
-                            let idx = steps.len() as u16;
-                            steps.push(Step {
-                                word: word_text,
-                                step_score,
-                                prev: prev_idx.unwrap_or(u16::MAX),
-                                total_score,
-                                total_chars,
-                            });
-                            best_head[end] = Some(idx);
-                        }
-                    }
-                }
-            }
-
-            for len in (MAX_SHORT_SYLLABLES + 1)..=std::cmp::min(MAX_LONG_LOOKUP_SYLLABLES, n - i) {
-                let span_syllables: Vec<&str> =
-                    seg[i..i + len].iter().map(|s| s.text.as_str()).collect();
-                let exact = span_syllables.join("'");
-                if !lexicon.has_key(&exact) {
-                    continue;
-                }
-                let span_poss = Self::pinyin_poss_for_span(&seg[i..i + len]);
-                let hits = lexicon.lookup_with_freq_top(&exact, dp_lookup_top);
-                for (word_text, freq) in hits {
-                    let step_score = Self::score_step_fast(
-                        &self.model.userdict,
-                        word_bigram,
-                        &word_text,
-                        freq,
-                        prev_word_owned.as_deref(),
-                        span_poss,
-                        lambda,
-                        unigram_factor,
-                        total_freq,
-                    );
-                    let total_score = prev_total + step_score;
-                    let total_chars = prev_chars + word_text.chars().count() as u16;
-                    let end = i + len;
-                    let better = match best_head[end] {
-                        None => true,
-                        Some(idx) => {
-                            let old = &steps[idx as usize];
-                            Self::totals_better_than(
-                                total_score,
-                                total_chars as i32,
-                                old.total_score,
-                                old.total_chars as i32,
-                                sentence_length_penalty,
-                            )
-                        }
-                    };
-                    if better {
-                        let idx = steps.len() as u16;
-                        steps.push(Step {
-                            word: word_text,
+                        consider(
+                            &mut beams,
+                            &mut steps,
+                            i + len,
+                            word_text,
                             step_score,
-                            prev: prev_idx.unwrap_or(u16::MAX),
+                            prev_link,
                             total_score,
                             total_chars,
-                        });
-                        best_head[end] = Some(idx);
+                            sentence_length_penalty,
+                            beam_width,
+                        );
                     }
                 }
             }
         }
 
-        let head = best_head[n]?;
-        let mut words = Vec::new();
-        let mut idx = head;
-        loop {
-            let s = &steps[idx as usize];
-            words.push((s.word.as_str(), s.step_score));
-            if s.prev == u16::MAX {
+        let mut out: Vec<(String, f32)> = Vec::new();
+        let mut seen_text: HashSet<String> = HashSet::new();
+        for &head in &beams[n] {
+            let mut words = Vec::new();
+            let mut idx = head;
+            loop {
+                let s = &steps[idx as usize];
+                words.push((s.word.as_str(), s.step_score));
+                if s.prev == u16::MAX {
+                    break;
+                }
+                idx = s.prev;
+            }
+            words.reverse();
+            let text: String = words.iter().map(|(w, _)| *w).collect();
+            if !seen_text.insert(text.clone()) {
+                continue;
+            }
+            let score: f32 = words.iter().map(|(_, s)| s).sum();
+            out.push((text, score));
+            if out.len() >= nbest {
                 break;
             }
-            idx = s.prev;
         }
-        words.reverse();
-        let text: String = words.iter().map(|(w, _)| *w).collect();
-        let score: f32 = words.iter().map(|(_, s)| s).sum();
-        Some((text, score))
+        out
     }
 
     /// Compare two trellis totals (score + char length) like `path_better_than`.

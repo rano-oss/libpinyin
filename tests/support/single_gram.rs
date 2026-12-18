@@ -104,8 +104,7 @@ impl SingleGram {
         };
 
         let total = self.total_freq as f32;
-        for i in start..self.items.len() {
-            let (tok, freq) = self.items[i];
+        for &(tok, freq) in &self.items[start..] {
             if tok >= range_end {
                 break;
             }

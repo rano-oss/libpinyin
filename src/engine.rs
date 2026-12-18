@@ -493,7 +493,14 @@ impl Engine {
         let mut seen: HashSet<String> = HashSet::with_capacity(64);
         let seg_pinyin_poss = Self::pinyin_poss_for_span(seg);
         let allow_fuzzy = self.model.config.allow_fuzzy;
-        let (lambda, unigram_factor, sentence_length_penalty, emit_sentences, sentence_nbest, total_freq) = {
+        let (
+            lambda,
+            unigram_factor,
+            sentence_length_penalty,
+            emit_sentences,
+            sentence_nbest,
+            total_freq,
+        ) = {
             let cfg = &self.model.config;
             let lex = &self.model.lexicon;
             (
@@ -715,9 +722,7 @@ impl Engine {
                         ranked.push((word_text, score));
                     }
                 }
-                ranked.sort_by(|a, b| {
-                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                });
+                ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
                 ranked.truncate(nbest);
                 return ranked;
             }
@@ -834,8 +839,7 @@ impl Engine {
                     let span_syllables: Vec<&str> =
                         seg[i..i + len].iter().map(|s| s.text.as_str()).collect();
                     let amb = allow_fuzzy && len <= amb_span_syllables;
-                    for (lookup_key, key_poss) in Self::lookup_key_variants(&span_syllables, amb)
-                    {
+                    for (lookup_key, key_poss) in Self::lookup_key_variants(&span_syllables, amb) {
                         let poss = (span_poss * key_poss).max(0.01);
                         let hits = lexicon.lookup_with_freq_top(&lookup_key, dp_lookup_top);
                         for (word_text, freq) in hits {

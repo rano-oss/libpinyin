@@ -267,26 +267,6 @@ impl Engine {
                 }
             }
         }
-        if want_emoji {
-            if let Some(ref emoji_dict) = self.emoji_dict {
-                // Exact keyword on the raw buffer, else on the top candidate when
-                // it is a whole word (e.g. kafei → 咖啡 → ☕). Single characters
-                // are not bridged: nearly every syllable would get an emoji.
-                let entry = emoji_dict.lookup_best(input).or_else(|| {
-                    vec.first()
-                        .filter(|c| c.text.chars().count() > 1)
-                        .and_then(|c| emoji_dict.lookup_best(&c.text))
-                });
-                if let Some(entry) = entry {
-                    if !vec.iter().any(|c| c.text == entry.emoji)
-                        && !extras.iter().any(|c| c.text == entry.emoji)
-                    {
-                        extras.push(Candidate::new(entry.emoji.clone(), -80.0));
-                    }
-                }
-            }
-        }
-
         if !extras.is_empty() {
             const PHONETIC_HEAD: usize = 3;
             let keep_phonetic = self.limit.saturating_sub(extras.len()).max(1);
@@ -299,6 +279,29 @@ impl Engine {
             merged.append(&mut extras);
             merged.append(&mut vec);
             vec = merged;
+        }
+
+        // As in fcitx5: each emoji follows the candidate whose text is its
+        // keyword, and consumes the same input.
+        if want_emoji {
+            if let Some(ref emoji_dict) = self.emoji_dict {
+                let mut seen: HashSet<String> = vec.iter().map(|c| c.text.clone()).collect();
+                let mut merged = Vec::with_capacity(vec.len());
+                for candidate in vec.drain(..) {
+                    let emoji: Vec<Candidate> = emoji_dict
+                        .lookup(&candidate.text)
+                        .into_iter()
+                        .filter(|e| seen.insert(e.emoji.clone()))
+                        .map(|e| Candidate {
+                            text: e.emoji.clone(),
+                            ..candidate.clone()
+                        })
+                        .collect();
+                    merged.push(candidate);
+                    merged.extend(emoji);
+                }
+                vec = merged;
+            }
         }
 
         if vec.len() > self.limit {

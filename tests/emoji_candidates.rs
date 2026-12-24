@@ -1,67 +1,33 @@
-//! Emoji mixed-input via public [`Engine`] API.
+//! Emoji candidates via public [`Engine`] API.
 
 mod common;
 
 use common::{data_dir, isolate_userdict, lock_engine_tests};
 
-#[test]
-fn engine_appends_emoji_for_exact_input_keyword() {
-    let _lock = lock_engine_tests();
-    isolate_userdict("emoji-engine");
-    let mut engine = libpinyin::Engine::from_data_dir(data_dir()).expect("load");
-
-    engine.set_emoji_enabled(false);
-    let without: Vec<_> = engine.input("smile").into_iter().map(|c| c.text).collect();
-
-    engine.set_emoji_enabled(true);
-    let with = engine.input("smile");
-    let texts: Vec<_> = with.iter().map(|c| c.text.as_str()).collect();
-    let page_size = 9;
-    let emoji = with.iter().find(|c| !without.iter().any(|w| w == &c.text));
-    assert!(
-        emoji.is_some(),
-        "expected an emoji extra for 'smile', got {:?}",
-        &texts[..texts.len().min(12)]
-    );
-    let idx = texts
-        .iter()
-        .position(|t| *t == emoji.unwrap().text.as_str())
-        .unwrap();
-    assert!(
-        idx < page_size,
-        "emoji buried at index {} (page {}); expected first page: {:?}",
-        idx,
-        idx / page_size,
-        &texts[..texts.len().min(page_size)]
-    );
+fn texts(engine: &mut libpinyin::Engine, input: &str, emoji: bool) -> Vec<String> {
+    engine.set_emoji_enabled(emoji);
+    engine.input(input).into_iter().map(|c| c.text).collect()
 }
 
-/// Candidates that enabling emoji adds for `input`.
-fn emoji_extras(engine: &mut libpinyin::Engine, input: &str) -> Vec<String> {
-    engine.set_emoji_enabled(false);
-    let without: Vec<_> = engine.input(input).into_iter().map(|c| c.text).collect();
-    engine.set_emoji_enabled(true);
-    let with = engine.input(input).into_iter().map(|c| c.text);
-    with.filter(|t| !without.contains(t)).collect()
+fn engine(userdict: &str) -> libpinyin::Engine {
+    isolate_userdict(userdict);
+    libpinyin::Engine::from_data_dir(data_dir()).expect("load")
 }
 
 #[test]
-fn engine_bridges_whole_word_to_emoji() {
+fn emoji_follows_its_word() {
     let _lock = lock_engine_tests();
-    isolate_userdict("emoji-word");
-    let mut engine = libpinyin::Engine::from_data_dir(data_dir()).expect("load");
-
-    assert_eq!(emoji_extras(&mut engine, "kafei"), ["☕"]);
-}
-
-#[test]
-fn engine_does_not_bridge_single_characters() {
-    let _lock = lock_engine_tests();
-    isolate_userdict("emoji-single");
-    let mut engine = libpinyin::Engine::from_data_dir(data_dir()).expect("load");
-
-    for input in ["wo", "ni", "de", "le", "xin"] {
-        let extras = emoji_extras(&mut engine, input);
-        assert!(extras.is_empty(), "{input}: {extras:?}");
+    let mut engine = engine("emoji-follows");
+    for (input, word, emoji) in [("kafei", "咖啡", "☕"), ("xin", "心", "💌")] {
+        let with = texts(&mut engine, input, true);
+        let at = with.iter().position(|t| t == word).expect(word);
+        assert_eq!(with[at + 1], emoji, "{input}: {:?}", &with[..at + 3]);
     }
+}
+
+#[test]
+fn no_emoji_when_disabled() {
+    let _lock = lock_engine_tests();
+    let mut engine = engine("emoji-disabled");
+    assert!(!texts(&mut engine, "kafei", false).iter().any(|t| t == "☕"));
 }

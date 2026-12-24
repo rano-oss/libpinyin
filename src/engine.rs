@@ -269,13 +269,13 @@ impl Engine {
         }
         if want_emoji {
             if let Some(ref emoji_dict) = self.emoji_dict {
-                // Exact ASCII/Chinese keyword on the raw buffer, else bridge via
-                // top phonetic candidates (e.g. xin → 心 → 💌).
+                // Exact keyword on the raw buffer, else on the top candidate when
+                // it is a whole word (e.g. kafei → 咖啡 → ☕). Single characters
+                // are not bridged: nearly every syllable would get an emoji.
                 let entry = emoji_dict.lookup_best(input).or_else(|| {
-                    vec.iter()
-                        .take(8)
-                        .filter_map(|c| emoji_dict.lookup_best(&c.text))
-                        .max_by_key(|e| e.frequency)
+                    vec.first()
+                        .filter(|c| c.text.chars().count() > 1)
+                        .and_then(|c| emoji_dict.lookup_best(&c.text))
                 });
                 if let Some(entry) = entry {
                     if !vec.iter().any(|c| c.text == entry.emoji)

@@ -36,31 +36,32 @@ fn engine_appends_emoji_for_exact_input_keyword() {
     );
 }
 
+/// Candidates that enabling emoji adds for `input`.
+fn emoji_extras(engine: &mut libpinyin::Engine, input: &str) -> Vec<String> {
+    engine.set_emoji_enabled(false);
+    let without: Vec<_> = engine.input(input).into_iter().map(|c| c.text).collect();
+    engine.set_emoji_enabled(true);
+    let with = engine.input(input).into_iter().map(|c| c.text);
+    with.filter(|t| !without.contains(t)).collect()
+}
+
 #[test]
-fn engine_bridges_pinyin_to_chinese_emoji_keyword() {
+fn engine_bridges_whole_word_to_emoji() {
     let _lock = lock_engine_tests();
-    isolate_userdict("emoji-xin");
+    isolate_userdict("emoji-word");
     let mut engine = libpinyin::Engine::from_data_dir(data_dir()).expect("load");
 
-    engine.set_emoji_enabled(false);
-    let without: Vec<_> = engine.input("xin").into_iter().map(|c| c.text).collect();
+    assert_eq!(emoji_extras(&mut engine, "kafei"), ["☕"]);
+}
 
-    engine.set_emoji_enabled(true);
-    let with = engine.input("xin");
-    let texts: Vec<_> = with.iter().map(|c| c.text.as_str()).collect();
-    let emoji = with.iter().find(|c| !without.iter().any(|w| w == &c.text));
-    assert!(
-        emoji.is_some(),
-        "expected emoji extra for xin (via 心), got {:?}",
-        &texts[..texts.len().min(12)]
-    );
-    let idx = texts
-        .iter()
-        .position(|t| *t == emoji.unwrap().text.as_str())
-        .unwrap();
-    assert!(
-        idx < 9,
-        "emoji buried at {idx}; first page: {:?}",
-        &texts[..texts.len().min(9)]
-    );
+#[test]
+fn engine_does_not_bridge_single_characters() {
+    let _lock = lock_engine_tests();
+    isolate_userdict("emoji-single");
+    let mut engine = libpinyin::Engine::from_data_dir(data_dir()).expect("load");
+
+    for input in ["wo", "ni", "de", "le", "xin"] {
+        let extras = emoji_extras(&mut engine, input);
+        assert!(extras.is_empty(), "{input}: {extras:?}");
+    }
 }
